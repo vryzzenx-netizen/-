@@ -11,11 +11,13 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 class AgentService : AccessibilityService() {
 
@@ -27,43 +29,47 @@ class AgentService : AccessibilityService() {
         const val ACTION_STOP = "com.example.geminichat.STOP"
         const val MAX_STEPS = 15
 
-        // Сюда ИИ не заходит. Можно дополнять.
+        // Сюда ИИ не заходит
         val BLOCKED = setOf(
             "com.android.settings",
             "com.android.permissioncontroller",
             "com.google.android.permissioncontroller",
             "com.android.packageinstaller",
-            "com.google.android.packageinstaller"
+            "com.google.android.packageinstaller",
+            "com.miui.securitycenter",
+            "com.miui.packageinstaller",
+            "com.lbe.security.miui"
         )
 
         val SYSTEM = """
-You are an agent that controls an Android phone through the accessibility API on behalf of its owner.
-Each turn you receive: TASK, ACTIONS ALREADY DONE, INSTALLED APPS, CURRENT SCREEN (numbered elements).
-Reply with ONE JSON object and nothing else. Fields: "thought" (short reasoning in Russian) and "action".
+You control an Android phone through accessibility on behalf of its owner. Be fast and decisive.
+Each turn you get: TASK, DONE SO FAR, optionally INSTALLED APPS, and SCREEN (numbered elements).
+Reply with ONE JSON object and nothing else. Always include "thought" (max 8 words, Russian) and "action".
 Actions:
-{"action":"open_app","app":"<name from INSTALLED APPS>"}
-{"action":"click","id":<number from CURRENT SCREEN>}
-{"action":"type","id":<number of input field, optional>,"text":"...","submit":true or false}
-{"action":"scroll","direction":"down" or "up"}
-{"action":"back"}  {"action":"home"}  {"action":"wait"}
-{"action":"done","message":"<short result in Russian>"}
-{"action":"fail","message":"<why, in Russian>"}
+{"thought":"...","action":"open_app","app":"<exact name from INSTALLED APPS>"}
+{"thought":"...","action":"click","id":<number from SCREEN>}
+{"thought":"...","action":"type","id":<number of input field>,"text":"...","submit":true}
+{"thought":"...","action":"scroll","direction":"down"}   (or "up")
+{"thought":"...","action":"back"}   {"thought":"...","action":"home"}   {"thought":"...","action":"wait"}
+{"thought":"...","action":"done","message":"<short result, Russian>"}
+{"thought":"...","action":"fail","message":"<reason, Russian>"}
 Rules:
-- Exactly one action per turn. Use only ids that exist in the CURRENT SCREEN.
-- To search, type the query with submit=true. If Enter did not work, click the search button.
-- If an app did not open, use home and click its icon, or try again.
-- Check the screen to make sure progress happened before saying done.
-- Never enter or read passwords or card numbers. Never confirm payments, purchases, money transfers, deletions, or sending messages unless the TASK explicitly asks for exactly that. Otherwise answer fail and explain.
-- If the same action fails twice, try a different way. If impossible, answer fail.
-- Screens marked as blocked are not available to you: use back, home or open_app.
+- One action per turn. Use only ids that exist in SCREEN.
+- The owner may name apps in Russian (хром = Chrome, ютуб = YouTube, телеграм = Telegram, настройки = Settings). Map them to names from INSTALLED APPS.
+- To search: type the query with submit=true. If Enter did not work, click the search button.
+- When the goal is visibly reached, answer done at once. No extra steps.
+- Never enter or read passwords or card numbers. Never confirm payments, purchases, transfers, deletions or send messages unless TASK explicitly asks for exactly that; otherwise answer fail.
+- If an action fails twice, try another way; if impossible answer fail.
+- Screens marked as closed are not available: use back, home or open_app.
 """.trimIndent()
     }
 
     private class Snap(val text: String, val nodes: HashMap<Int, AccessibilityNodeInfo>)
 
     private val ui = Handler(Looper.getMainLooper())
-    @Volatile private var cancelled = false
+    private val runId = AtomicInteger(0)
     @Volatile private var worker: Thread? = null
+    @Volatile private var receiverRegistered = false
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -74,11 +80,17 @@ Rules:
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        val f = IntentFilter(ACTION_STOP)
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(stopReceiver, f, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(stopReceiver, f)
+        try {
+            if (!receiverRegistered) {
+                val f = IntentFilter(ACTION_STOP)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(stopReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(stopReceiver, f)
+                }
+                receiverRegistered = true
+            }
+        } catch (t: Throwable) {
         }
     }
 
@@ -96,119 +108,237 @@ Rules:
     }
 
     private fun cleanup() {
-        cancelled = true
+        runId.incrementAndGet()
+        abortNet()
         worker?.interrupt()
-        instance = null
-        try {
-            unregisterReceiver(stopReceiver)
-        } catch (_: Exception) {
+        if (instance === this) instance = null
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(stopReceiver)
+            } catch (_: Throwable) {
+            }
+            receiverRegistered = false
         }
+        stopHelpers(true)
+    }
+
+    private fun stopHelpers(includeStopButton: Boolean) {
+        try {
+            stopService(Intent(this, KeepAliveService::class.java))
+        } catch (_: Throwable) {
+        }
+        if (includeStopButton) {
+            try {
+                stopService(Intent(this, StopService::class.java))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun abortNet() {
+        Thread { Gemini.abort() }.start()
     }
 
     // ---------- управление задачей ----------
 
     fun runTask(task: String) {
-        if (worker?.isAlive == true) {
-            log("Уже выполняется другая задача")
-            return
-        }
-        cancelled = false
-        worker = Thread { agentLoop(task) }.apply { start() }
+        val id = runId.incrementAndGet() // делает недействительной любую старую задачу
+        abortNet()
+        worker?.interrupt()
+        val t = Thread { agentLoop(task, id) }
+        t.isDaemon = true
+        t.setUncaughtExceptionHandler { _, e -> log(id, "❌ Сбой: ${e.message}") }
+        worker = t
+        t.start()
     }
 
     fun cancelTask(msg: String) {
-        cancelled = true
+        runId.incrementAndGet()
+        abortNet()
         worker?.interrupt()
-        log(msg)
+        stopHelpers(false)
+        logRaw(msg)
     }
 
-    private fun isCancelled() = cancelled || File(filesDir, "stop.flag").exists()
+    private fun isCancelled(id: Int) = id != runId.get() || File(filesDir, "stop.flag").exists()
 
-    private fun log(m: String) {
+    private fun log(id: Int, m: String) {
+        if (id == runId.get()) logRaw(m)
+    }
+
+    private fun logRaw(m: String) {
         logs.add(m)
         ui.post { listener?.invoke() }
     }
 
+    private fun toast(id: Int, m: String) {
+        if (id != runId.get()) return
+        ui.post {
+            try {
+                Toast.makeText(applicationContext, m, Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     // ---------- главный цикл ----------
 
-    private fun agentLoop(task: String) {
+    private fun agentLoop(task: String, id: Int) {
         val done = ArrayList<String>()
         try {
-            log("▶ Задача: $task")
-            val apps = installedApps().map { it.first }.sorted().take(150).joinToString(", ")
-            Thread.sleep(500)
+            log(id, "▶ $task")
+            val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+            val agentModel = (prefs.getString("agent_model", "") ?: "").ifBlank { MainActivity.DEFAULT_AGENT_MODEL }
+            val apps = installedApps().map { it.first }.sorted().take(120).joinToString(", ")
+            var snap = snapshot()
+
+            // Без кнопки СТОП на экране ИИ не работает
+            var waited = 0
+            while (!File(filesDir, "stop.ready").exists()) {
+                if (isCancelled(id)) throw CancellationException()
+                if (waited >= 5000) {
+                    log(id, "⚠ Кнопка СТОП не появилась — для безопасности остановлено")
+                    return
+                }
+                Thread.sleep(100)
+                waited += 100
+            }
+
+            var showApps = true
             for (step in 1..MAX_STEPS) {
-                if (isCancelled()) throw CancellationException()
-                val snap = snapshot()
-                val recent = done.takeLast(10)
-                val prompt = "TASK: $task\n\n" +
-                        "ACTIONS ALREADY DONE:\n" + (if (recent.isEmpty()) "(none)" else recent.joinToString("\n")) + "\n\n" +
-                        "INSTALLED APPS: $apps\n\n" +
-                        "CURRENT SCREEN:\n" + snap.text
+                if (isCancelled(id)) throw CancellationException()
+
+                val sb = StringBuilder()
+                sb.append("TASK: ").append(task).append("\n\n")
+                if (done.isNotEmpty()) {
+                    sb.append("DONE SO FAR:\n").append(done.takeLast(6).joinToString("\n")).append("\n\n")
+                }
+                if (showApps) sb.append("INSTALLED APPS: ").append(apps).append("\n\n")
+                sb.append("SCREEN:\n").append(snap.text)
+                showApps = false
 
                 val contents = JSONArray().put(
                     JSONObject().put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                        .put("parts", JSONArray().put(JSONObject().put("text", sb.toString())))
                 )
-                val reply = Gemini.generate(this, contents, SYSTEM, true) { isCancelled() }
-                if (isCancelled()) throw CancellationException()
+                val reply = Gemini.generate(
+                    this, contents, SYSTEM,
+                    json = true, fast = true, model = agentModel,
+                    cancelled = { isCancelled(id) }
+                )
+                if (isCancelled(id)) throw CancellationException()
 
                 val j = try {
                     JSONObject(reply.substring(reply.indexOf('{'), reply.lastIndexOf('}') + 1))
                 } catch (e: Exception) {
-                    done.add("$step. (ответ модели не распознан)")
+                    null
+                }
+                if (j == null) {
+                    done.add("$step. (ответ не распознан — ответь одним JSON-объектом)")
                     continue
                 }
+
                 val action = j.optString("action")
-                log("Шаг $step: ${j.optString("thought")} → $action")
+                log(id, "• $step. ${describe(j)}")
 
                 if (action == "done") {
-                    log("✅ " + j.optString("message"))
+                    val m = j.optString("message")
+                    log(id, "✅ $m")
+                    toast(id, "✅ $m")
                     return
                 }
                 if (action == "fail") {
-                    log("⚠ " + j.optString("message"))
+                    val m = j.optString("message")
+                    log(id, "⚠ $m")
+                    toast(id, "⚠ $m")
                     return
                 }
 
-                if (isCancelled()) throw CancellationException()
+                if (isCancelled(id)) throw CancellationException()
                 val result = perform(j, snap)
-                done.add("$step. ${j.toString().take(150)} → $result")
-                Thread.sleep(if (action == "open_app") 2200 else 1200)
+                val c = JSONObject(j.toString())
+                c.remove("thought")
+                done.add("$step. $c -> $result")
+                if (result.startsWith("приложение не найдено")) showApps = true
+
+                snap = when (action) {
+                    "open_app" -> settle(900, 3000, id)
+                    "wait" -> settle(1200, 3000, id)
+                    else -> settle(300, 1800, id)
+                }
             }
-            log("⏱ Достигнут лимит в $MAX_STEPS шагов")
+            log(id, "⏱ Достигнут лимит в $MAX_STEPS шагов")
+            toast(id, "⏱ Лимит шагов")
         } catch (e: CancellationException) {
-            if (!cancelled) log("⏹ Остановлено")
         } catch (e: InterruptedException) {
-            if (!cancelled) log("⏹ Остановлено")
-        } catch (e: Exception) {
-            log("❌ Ошибка: ${e.message}")
+        } catch (e: Throwable) {
+            log(id, "❌ Ошибка: ${e.message}")
         } finally {
-            stopService(Intent(this, StopService::class.java))
+            if (id == runId.get()) stopHelpers(true)
         }
+    }
+
+    private fun describe(j: JSONObject): String = when (j.optString("action")) {
+        "open_app" -> "открываю «${j.optString("app")}»"
+        "click" -> "нажимаю элемент ${j.optInt("id")}"
+        "type" -> "ввожу «${j.optString("text")}»"
+        "scroll" -> "прокручиваю ${j.optString("direction")}"
+        "back" -> "назад"
+        "home" -> "на рабочий стол"
+        "wait" -> "жду"
+        else -> j.optString("action")
+    }
+
+    // Ждём, пока экран перестанет меняться (но не дольше maxMs)
+    private fun settle(minMs: Long, maxMs: Long, id: Int): Snap {
+        Thread.sleep(minMs)
+        var snap = snapshot()
+        var last = snap.text.hashCode()
+        val deadline = System.currentTimeMillis() + (maxMs - minMs)
+        while (System.currentTimeMillis() < deadline) {
+            if (isCancelled(id)) throw CancellationException()
+            Thread.sleep(150)
+            val s = snapshot()
+            val h = s.text.hashCode()
+            snap = s
+            if (h == last) break
+            last = h
+        }
+        return snap
     }
 
     // ---------- экран ----------
 
     private fun isBlocked(pkg: String) = pkg == packageName || pkg in BLOCKED
 
-    private fun currentPkg() = rootInActiveWindow?.packageName?.toString() ?: ""
+    private fun currentPkg(): String = try {
+        rootInActiveWindow?.packageName?.toString() ?: ""
+    } catch (e: Throwable) {
+        ""
+    }
 
     private fun snapshot(): Snap {
         val nodes = HashMap<Int, AccessibilityNodeInfo>()
-        val root = rootInActiveWindow ?: return Snap("Экран недоступен. Попробуй wait или home.", nodes)
+        val root = (try {
+            rootInActiveWindow
+        } catch (e: Throwable) {
+            null
+        }) ?: return Snap("Экран недоступен. Используй wait, home или open_app.", nodes)
+
         val pkg = root.packageName?.toString() ?: ""
         if (isBlocked(pkg)) {
             return Snap("Экран закрыт для ИИ (приложение $pkg). Используй back, home или open_app.", nodes)
         }
-        val sb = StringBuilder("Приложение на экране: $pkg\n")
+        val sb = StringBuilder("APP: $pkg\n")
         var n = 0
+        var visited = 0
 
         fun walk(node: AccessibilityNodeInfo, depth: Int) {
-            if (n >= 90 || depth > 40) return
+            if (n >= 60 || visited >= 400 || depth > 30) return
+            visited++
             if (!node.isVisibleToUser) return
-            val text = if (node.isPassword) "•••" else (node.text?.toString()?.take(60) ?: "")
-            val desc = node.contentDescription?.toString()?.take(60) ?: ""
+            val text = if (node.isPassword) "•••" else (node.text?.toString()?.take(50) ?: "")
+            val desc = node.contentDescription?.toString()?.take(50) ?: ""
             val interesting = node.isClickable || node.isEditable || node.isScrollable ||
                     text.isNotBlank() || desc.isNotBlank()
             if (interesting) {
@@ -224,6 +354,7 @@ Rules:
                 sb.append("\n")
             }
             for (i in 0 until node.childCount) {
+                if (n >= 60) break
                 val c = node.getChild(i) ?: continue
                 walk(c, depth + 1)
             }
@@ -251,7 +382,7 @@ Rules:
                 "back" -> if (performGlobalAction(GLOBAL_ACTION_BACK)) "ok" else "не удалось"
                 "home" -> if (performGlobalAction(GLOBAL_ACTION_HOME)) "ok" else "не удалось"
                 "wait" -> {
-                    Thread.sleep(2000)
+                    Thread.sleep(800)
                     "ok"
                 }
                 else -> "неизвестное действие"
@@ -294,7 +425,7 @@ Rules:
             return "не удалось ввести текст"
         }
         if (j.optBoolean("submit", false)) {
-            Thread.sleep(400)
+            Thread.sleep(300)
             if (Build.VERSION.SDK_INT >= 30) {
                 target.refresh()
                 val ok = target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -327,7 +458,7 @@ Rules:
         depth: Int = 0,
         pred: (AccessibilityNodeInfo) -> Boolean
     ): AccessibilityNodeInfo? {
-        if (depth > 40) return null
+        if (depth > 30) return null
         if (pred(n)) return n
         for (i in 0 until n.childCount) {
             val c = n.getChild(i) ?: continue
