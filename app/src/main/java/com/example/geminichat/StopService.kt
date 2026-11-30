@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
@@ -22,7 +21,7 @@ import android.widget.Toast
 import java.io.File
 import kotlin.math.abs
 
-// Работает в отдельном процессе (:stop), ИИ до этой кнопки добраться не может.
+// Работает в отдельном процессе (:stop). ИИ до этой кнопки добраться не может.
 class StopService : Service() {
 
     private var wm: WindowManager? = null
@@ -36,6 +35,7 @@ class StopService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Fonts.init(this)
         startAsForeground()
         showButton()
     }
@@ -60,7 +60,7 @@ class StopService : Service() {
 
     private fun showButton() {
         if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
+            failStop()
             return
         }
         val manager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -69,14 +69,14 @@ class StopService : Service() {
         val tv = TextView(this).apply {
             text = "⏹ СТОП"
             setTextColor(Color.WHITE)
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 17f
+            typeface = Fonts.bold
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(28).toFloat()
-                setColor(Color.parseColor("#D32F2F"))
-            }
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#FF5C7A"), Color.parseColor("#D32F2F"))
+            ).apply { cornerRadius = dp(28).toFloat() }
             // Скрыта от служб доступности — ИИ её "не видит"
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -128,9 +128,20 @@ class StopService : Service() {
         try {
             manager.addView(tv, lp)
             button = tv
+            // Метка: кнопка на экране. Без неё ИИ не начнёт работу.
+            File(filesDir, "stop.ready").writeText("1")
         } catch (e: Exception) {
-            stopSelf()
+            failStop()
         }
+    }
+
+    private fun failStop() {
+        try {
+            File(filesDir, "stop.flag").writeText("1")
+        } catch (_: Exception) {
+        }
+        sendBroadcast(Intent(AgentService.ACTION_STOP).setPackage(packageName))
+        stopSelf()
     }
 
     private fun stopAll() {
@@ -139,6 +150,10 @@ class StopService : Service() {
         } catch (_: Exception) {
         }
         sendBroadcast(Intent(AgentService.ACTION_STOP).setPackage(packageName))
+        try {
+            stopService(Intent(this, KeepAliveService::class.java))
+        } catch (_: Exception) {
+        }
         Toast.makeText(this, "⏹ ИИ остановлен", Toast.LENGTH_SHORT).show()
         stopSelf()
     }
@@ -149,6 +164,10 @@ class StopService : Service() {
         } catch (_: Exception) {
         }
         button = null
+        try {
+            File(filesDir, "stop.ready").delete()
+        } catch (_: Exception) {
+        }
         super.onDestroy()
     }
 }
