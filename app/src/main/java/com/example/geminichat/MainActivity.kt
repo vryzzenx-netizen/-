@@ -2,33 +2,44 @@ package com.example.geminichat
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.File
 
 class MainActivity : Activity() {
 
     companion object {
         const val DEFAULT_MODEL = "gemini-2.5-flash"
         const val DEFAULT_SYS = "Ты — полезный и дружелюбный ИИ-ассистент. Отвечай на языке пользователя."
+        const val REQ_VOICE = 100
     }
 
     private lateinit var chat: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
     private lateinit var sendBtn: Button
+    private lateinit var phoneMode: Switch
+    private var agentBubble: TextView? = null
     private val history = JSONArray()
     private var busy = false
     private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,7 +53,7 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(10), dp(8), dp(10))
+            setPadding(dp(16), dp(10), dp(8), dp(6))
             setBackgroundColor(Color.WHITE)
         }
         val title = TextView(this).apply {
@@ -51,25 +62,36 @@ class MainActivity : Activity() {
             setTextColor(Color.BLACK)
         }
         bar.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val clearBtn = Button(this).apply {
+        bar.addView(Button(this).apply {
             text = "Очистить"
             setOnClickListener { clearChat() }
-        }
-        val setBtn = Button(this).apply {
+        })
+        bar.addView(Button(this).apply {
             text = "⚙"
             setOnClickListener { showSettings() }
-        }
-        bar.addView(clearBtn)
-        bar.addView(setBtn)
+        })
         root.addView(bar)
+
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(8), dp(8))
+            setBackgroundColor(Color.WHITE)
+        }
+        phoneMode = Switch(this).apply { text = "📱 Управлять телефоном" }
+        modeRow.addView(phoneMode, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        modeRow.addView(Button(this).apply {
+            text = "Доступы"
+            setOnClickListener { showPermissions() }
+        })
+        root.addView(modeRow)
 
         chat = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         scroll = ScrollView(this).apply { addView(chat) }
-        root.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -78,24 +100,45 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
         input = EditText(this).apply {
-            hint = "Сообщение…"
+            hint = "Сообщение или команда…"
             maxLines = 5
+        }
+        val micBtn = Button(this).apply {
+            text = "🎤"
+            setOnClickListener { startVoice() }
         }
         sendBtn = Button(this).apply {
             text = "➤"
-            setOnClickListener { send() }
+            setOnClickListener { submit() }
         }
         row.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(micBtn)
         row.addView(sendBtn)
         root.addView(row)
 
         setContentView(root)
 
-        addBubble("Привет! Я твоя нейросеть на базе Gemini. Чем помочь?", false)
-        if (prefs.getString("key", "").isNullOrBlank()) {
-            showSettings()
+        AgentService.listener = {
+            agentBubble?.text = AgentService.logs.joinToString("\n")
+            scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
         }
+
+        addBubble("Привет! Я твоя нейросеть на базе Gemini. Включи переключатель «Управлять телефоном» и скажи, что сделать.", false)
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        if (prefs.getString("key", "").isNullOrBlank()) showSettings()
     }
+
+    override fun onDestroy() {
+        AgentService.listener = null
+        super.onDestroy()
+    }
+
+    // ---------- UI ----------
 
     private fun addBubble(text: String, isUser: Boolean): TextView {
         val tv = TextView(this).apply {
@@ -121,9 +164,15 @@ class MainActivity : Activity() {
         return tv
     }
 
+    private fun hideKeyboard() {
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(input.windowToken, 0)
+    }
+
     private fun clearChat() {
-        history.let { while (it.length() > 0) it.remove(0) }
+        while (history.length() > 0) history.remove(0)
         chat.removeAllViews()
+        agentBubble = null
         addBubble("Чат очищен. О чём поговорим?", false)
     }
 
@@ -143,7 +192,7 @@ class MainActivity : Activity() {
             setSingleLine()
         }
         val sysEt = EditText(this).apply {
-            hint = "Системный промпт (характер нейросети)"
+            hint = "Системный промпт для режима чата"
             setText(prefs.getString("sys", DEFAULT_SYS))
             minLines = 3
         }
@@ -165,18 +214,94 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun send() {
-        if (busy) return
+    private fun showPermissions() {
+        val a11y = AgentService.instance != null
+        val overlay = Settings.canDrawOverlays(this)
+        val status = "Специальные возможности: " + (if (a11y) "✅ включены" else "❌ выключены") + "\n" +
+                "Поверх других окон (кнопка СТОП): " + (if (overlay) "✅ разрешено" else "❌ не разрешено") +
+                "\n\nБез обоих пунктов управление телефоном не запустится."
+        AlertDialog.Builder(this)
+            .setTitle("Доступы")
+            .setMessage(status)
+            .setPositiveButton("Спец. возможности") { _, _ ->
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            .setNeutralButton("Поверх окон") { _, _ ->
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                )
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    // ---------- голос ----------
+
+    private fun startVoice() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Говори команду")
+        try {
+            startActivityForResult(i, REQ_VOICE)
+        } catch (e: Exception) {
+            toast("На телефоне нет службы распознавания речи Google")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VOICE && resultCode == RESULT_OK) {
+            val t = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!t.isNullOrBlank()) {
+                input.setText(t)
+                submit()
+            }
+        }
+    }
+
+    // ---------- отправка ----------
+
+    private fun submit() {
         val text = input.text.toString().trim()
         if (text.isEmpty()) return
         if (prefs.getString("key", "").isNullOrBlank()) {
             showSettings()
             return
         }
-        input.setText("")
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(input.windowToken, 0)
+        if (phoneMode.isChecked) runPhoneTask(text) else sendChat(text)
+    }
 
+    private fun runPhoneTask(cmd: String) {
+        if (AgentService.instance == null) {
+            toast("Сначала включи «Специальные возможности» для этого приложения")
+            showPermissions()
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            toast("Нужно разрешение «Поверх других окон»: без кнопки СТОП я не запущусь")
+            showPermissions()
+            return
+        }
+        input.setText("")
+        hideKeyboard()
+        addBubble(cmd, true)
+        AgentService.logs.clear()
+        agentBubble = addBubble("⏳ Запускаю…", false)
+
+        File(filesDir, "stop.flag").delete()
+        startForegroundService(Intent(this, StopService::class.java))
+        Handler(Looper.getMainLooper()).postDelayed({
+            AgentService.instance?.runTask(cmd)
+            moveTaskToBack(true)
+        }, 800)
+    }
+
+    private fun sendChat(text: String) {
+        if (busy) return
+        input.setText("")
+        hideKeyboard()
         history.put(msg("user", text))
         addBubble(text, true)
         val pending = addBubble("…", false)
@@ -185,7 +310,8 @@ class MainActivity : Activity() {
 
         Thread {
             try {
-                val answer = callGemini()
+                val sys = prefs.getString("sys", DEFAULT_SYS) ?: DEFAULT_SYS
+                val answer = Gemini.generate(this, history, sys)
                 history.put(msg("model", answer))
                 runOnUiThread { pending.text = answer }
             } catch (e: Exception) {
@@ -204,44 +330,4 @@ class MainActivity : Activity() {
     private fun msg(role: String, text: String) = JSONObject()
         .put("role", role)
         .put("parts", JSONArray().put(JSONObject().put("text", text)))
-
-    private fun callGemini(): String {
-        val key = prefs.getString("key", "") ?: ""
-        val model = prefs.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
-        val sys = prefs.getString("sys", DEFAULT_SYS) ?: DEFAULT_SYS
-
-        val body = JSONObject()
-            .put("systemInstruction", JSONObject()
-                .put("parts", JSONArray().put(JSONObject().put("text", sys))))
-            .put("contents", history)
-
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("x-goog-api-key", key)
-        conn.connectTimeout = 20000
-        conn.readTimeout = 90000
-        conn.doOutput = true
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val resp = stream.bufferedReader().use { it.readText() }
-
-        if (code !in 200..299) {
-            val m = try {
-                JSONObject(resp).getJSONObject("error").getString("message")
-            } catch (e: Exception) { resp }
-            throw Exception("HTTP $code: $m")
-        }
-
-        val cands = JSONObject(resp).optJSONArray("candidates")
-        if (cands == null || cands.length() == 0) return "(пустой ответ — возможно, заблокирован фильтром)"
-        val parts = cands.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
-            ?: return "(пустой ответ)"
-        val sb = StringBuilder()
-        for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text", ""))
-        return sb.toString().trim().ifEmpty { "(пустой ответ)" }
-    }
 }
