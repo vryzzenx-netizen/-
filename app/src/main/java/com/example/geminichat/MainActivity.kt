@@ -1,13 +1,24 @@
 package com.example.geminichat
 
+import android.animation.ValueAnimator
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
@@ -20,44 +31,206 @@ import android.speech.RecognizerIntent
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.Window
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.InputMethodManager
-import android.widget.*
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+
+// ---------- фон: плавающие синие свечения на чёрном ----------
+
+class GlowView(ctx: Context) : View(ctx) {
+
+    private class Orb(val color: Int, val fx: Int, val fy: Int, val ox: Float, val oy: Float, val rf: Float)
+
+    private val orbs = listOf(
+        Orb(Color.parseColor("#1F6BFF"), 1, 1, 0f, 1.3f, 0.80f),
+        Orb(Color.parseColor("#0A84FF"), 2, 1, 2.1f, 0.4f, 0.66f),
+        Orb(Color.parseColor("#3D5AFE"), 1, 2, 4.0f, 2.6f, 0.62f)
+    )
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var shaders: List<RadialGradient> = emptyList()
+    private var radii = FloatArray(3)
+    private var phase = 0f
+
+    private val anim = ValueAnimator.ofFloat(0f, 6.2831855f).apply {
+        duration = 45000
+        repeatCount = ValueAnimator.INFINITE
+        interpolator = LinearInterpolator()
+        addUpdateListener {
+            phase = it.animatedValue as Float
+            invalidate()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        val base = max(w, h).toFloat()
+        radii = FloatArray(orbs.size) { base * orbs[it].rf }
+        shaders = orbs.mapIndexed { i, o ->
+            val c = o.color
+            val inner = Color.argb(0x5C, Color.red(c), Color.green(c), Color.blue(c))
+            val mid = Color.argb(0x20, Color.red(c), Color.green(c), Color.blue(c))
+            RadialGradient(
+                0f, 0f, radii[i],
+                intArrayOf(inner, mid, Color.TRANSPARENT),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+    }
+
+    override fun onDraw(c: Canvas) {
+        c.drawColor(Color.BLACK)
+        if (shaders.isEmpty()) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        for (i in orbs.indices) {
+            val o = orbs[i]
+            val cx = w * (0.5f + 0.5f * cos(phase * o.fx + o.ox))
+            val cy = h * (0.5f + 0.5f * sin(phase * o.fy + o.oy))
+            paint.shader = shaders[i]
+            c.save()
+            c.translate(cx, cy)
+            c.drawCircle(0f, 0f, radii[i], paint)
+            c.restore()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) {
+            if (!anim.isStarted) anim.start()
+        } else {
+            anim.cancel()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        anim.cancel()
+        super.onDetachedFromWindow()
+    }
+}
+
+// ---------- значки, нарисованные кодом ----------
+
+class IconDrawable(private val kind: String, tint: Int) : Drawable() {
+
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = tint
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    override fun draw(c: Canvas) {
+        val b = bounds
+        val s = minOf(b.width(), b.height()).toFloat()
+        val cx = b.exactCenterX()
+        val cy = b.exactCenterY()
+        p.strokeWidth = s * 0.085f
+        p.style = Paint.Style.STROKE
+        when (kind) {
+            "send" -> {
+                c.drawLine(cx, cy + s * 0.28f, cx, cy - s * 0.28f, p)
+                val head = Path()
+                head.moveTo(cx - s * 0.22f, cy - s * 0.06f)
+                head.lineTo(cx, cy - s * 0.30f)
+                head.lineTo(cx + s * 0.22f, cy - s * 0.06f)
+                c.drawPath(head, p)
+            }
+            "mic" -> {
+                c.drawRoundRect(
+                    RectF(cx - s * 0.12f, cy - s * 0.34f, cx + s * 0.12f, cy + s * 0.06f),
+                    s * 0.12f, s * 0.12f, p
+                )
+                c.drawArc(
+                    RectF(cx - s * 0.24f, cy - s * 0.20f, cx + s * 0.24f, cy + s * 0.22f),
+                    15f, 150f, false, p
+                )
+                c.drawLine(cx, cy + s * 0.22f, cx, cy + s * 0.34f, p)
+                c.drawLine(cx - s * 0.10f, cy + s * 0.34f, cx + s * 0.10f, cy + s * 0.34f, p)
+            }
+            "trash" -> {
+                c.drawLine(cx - s * 0.28f, cy - s * 0.18f, cx + s * 0.28f, cy - s * 0.18f, p)
+                c.drawLine(cx - s * 0.08f, cy - s * 0.28f, cx + s * 0.08f, cy - s * 0.28f, p)
+                c.drawLine(cx - s * 0.08f, cy - s * 0.28f, cx - s * 0.08f, cy - s * 0.18f, p)
+                c.drawLine(cx + s * 0.08f, cy - s * 0.28f, cx + s * 0.08f, cy - s * 0.18f, p)
+                val body = Path()
+                body.moveTo(cx - s * 0.21f, cy - s * 0.18f)
+                body.lineTo(cx - s * 0.17f, cy + s * 0.30f)
+                body.lineTo(cx + s * 0.17f, cy + s * 0.30f)
+                body.lineTo(cx + s * 0.21f, cy - s * 0.18f)
+                c.drawPath(body, p)
+            }
+            "settings" -> {
+                val y1 = cy - s * 0.16f
+                val y2 = cy + s * 0.16f
+                c.drawLine(cx - s * 0.30f, y1, cx + s * 0.30f, y1, p)
+                c.drawLine(cx - s * 0.30f, y2, cx + s * 0.30f, y2, p)
+                p.style = Paint.Style.FILL
+                c.drawCircle(cx + s * 0.12f, y1, s * 0.10f, p)
+                c.drawCircle(cx - s * 0.12f, y2, s * 0.10f, p)
+            }
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {
+        p.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        p.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+// ---------- главный экран ----------
 
 class MainActivity : Activity() {
 
     companion object {
         const val DEFAULT_MODEL = "gemini-2.5-flash"
-        const val DEFAULT_AGENT_MODEL = "gemini-2.5-flash-lite"
-        const val DEFAULT_SYS = "Ты — полезный и дружелюбный ИИ-ассистент. Отвечай на языке пользователя."
+        const val DEFAULT_AGENT_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_SYS = "Ты — Mega, полезный и дружелюбный ИИ-ассистент. Отвечай на языке пользователя."
         const val REQ_VOICE = 100
     }
 
-    // палитра
-    private val BG = Color.parseColor("#0E1120")
-    private val SURFACE = Color.parseColor("#171B30")
-    private val SURFACE2 = Color.parseColor("#1F2440")
-    private val STROKE = Color.parseColor("#2C3358")
-    private val TEXT = Color.parseColor("#ECEEF9")
-    private val MUTED = Color.parseColor("#8C93B8")
-    private val ACCENT = Color.parseColor("#7C5CFF")
-    private val ACCENT2 = Color.parseColor("#4F8CFF")
-    private val GOOD = Color.parseColor("#35D07F")
+    // палитра: чёрный AMOLED, белый, синий
+    private val TEXT = Color.parseColor("#F5F7FF")
+    private val MUTED = Color.parseColor("#8B93A7")
+    private val BLUE = Color.parseColor("#2B7BFF")
+    private val BLUE2 = Color.parseColor("#4DB2FF")
+    private val BLUE_DEEP = Color.parseColor("#1450FF")
+    private val GLASS = Color.parseColor("#14FFFFFF")
+    private val GLASS_STROKE = Color.parseColor("#2AFFFFFF")
+    private val BLUE_GLASS = Color.parseColor("#1F2B7BFF")
+    private val BLUE_STROKE = Color.parseColor("#702B7BFF")
+    private val GOOD = Color.parseColor("#34D399")
     private val WARN = Color.parseColor("#FFB547")
     private val BAD = Color.parseColor("#FF5C7A")
-    private val HEADER_TOP = Color.parseColor("#232852")
-    private val HEADER_BOTTOM = Color.parseColor("#141831")
-    private val AGENT_BG = Color.parseColor("#1A1F3D")
-    private val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
-    private val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
     private lateinit var chat: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
-    private lateinit var sendBtn: TextView
+    private lateinit var sendBtn: ImageView
     private lateinit var phoneMode: Switch
     private lateinit var statusView: TextView
     private var agentBubble: TextView? = null
@@ -93,27 +266,35 @@ class MainActivity : Activity() {
             if (stroke != 0) setStroke(dp(1), stroke)
         }
 
-    private fun ripple(fill: Int, radius: Float, stroke: Int = 0): RippleDrawable =
+    private fun blueGrad(radius: Float): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(BLUE_DEEP, BLUE2))
+            .apply { cornerRadius = radius }
+
+    private fun ripple(content: Drawable, radius: Float): RippleDrawable =
         RippleDrawable(
             ColorStateList.valueOf(Color.parseColor("#33FFFFFF")),
-            rounded(fill, radius, stroke),
+            content,
             rounded(Color.WHITE, radius)
         )
 
-    private fun gradRipple(radius: Float): RippleDrawable {
-        val g = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(ACCENT, ACCENT2))
-            .apply { cornerRadius = radius }
-        return RippleDrawable(
-            ColorStateList.valueOf(Color.parseColor("#44FFFFFF")),
-            g,
-            rounded(Color.WHITE, radius)
-        )
-    }
-
-    private fun circleBtn(text: String, sizeDp: Int, gradient: Boolean, onClick: () -> Unit): TextView =
-        label(text, 18f, Color.WHITE, Fonts.bold).apply {
-            gravity = Gravity.CENTER
-            background = if (gradient) gradRipple(dp(sizeDp) / 2f) else ripple(SURFACE2, dp(sizeDp) / 2f, STROKE)
+    // style: 0 — стекло, 1 — синяя кнопка со свечением, 2 — без фона
+    private fun iconBtn(kind: String, sizeDp: Int, style: Int, onClick: () -> Unit): ImageView =
+        ImageView(this).apply {
+            setImageDrawable(IconDrawable(kind, Color.WHITE))
+            val pad = (dp(sizeDp) * 0.27f).toInt()
+            setPadding(pad, pad, pad, pad)
+            val r = dp(sizeDp) / 2f
+            background = when (style) {
+                1 -> ripple(blueGrad(r), r)
+                0 -> ripple(rounded(GLASS, r, GLASS_STROKE), r)
+                else -> ripple(rounded(Color.TRANSPARENT, r), r)
+            }
+            if (style == 1 && Build.VERSION.SDK_INT >= 28) {
+                elevation = dp(8).toFloat()
+                outlineSpotShadowColor = BLUE
+                outlineAmbientShadowColor = BLUE
+            }
+            contentDescription = kind
             setOnClickListener { onClick() }
         }
 
@@ -121,7 +302,7 @@ class MainActivity : Activity() {
         label(text, 12f, Color.WHITE, Fonts.semi).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(9), dp(14), dp(9))
-            background = ripple(ACCENT, dp(14).toFloat())
+            background = ripple(blueGrad(dp(14).toFloat()), dp(14).toFloat())
             setOnClickListener { onClick() }
         }
 
@@ -130,66 +311,71 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Fonts.init(this)
-        window.setBackgroundDrawable(ColorDrawable(BG))
-        window.statusBarColor = HEADER_TOP
-        window.navigationBarColor = BG
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+
+        val frame = FrameLayout(this)
+        frame.addView(GlowView(this), FrameLayout.LayoutParams(MATCH, MATCH))
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
             fitsSystemWindows = true
         }
+        frame.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // --- шапка ---
+        // --- шапка (стекло) ---
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(12), dp(16))
-            val rr = dp(26).toFloat()
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR, intArrayOf(HEADER_TOP, HEADER_BOTTOM)
-            ).apply { cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, rr, rr, rr, rr) }
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+            background = rounded(GLASS, dp(26).toFloat(), GLASS_STROKE)
         }
-        val logo = label("G", 20f, Color.WHITE, Fonts.bold).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR, intArrayOf(ACCENT, ACCENT2)
-            ).apply { shape = GradientDrawable.OVAL }
+        val logoBox = FrameLayout(this).apply {
+            background = rounded(Color.BLACK, dp(14).toFloat(), GLASS_STROKE)
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
         }
-        header.addView(logo, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val logoImg = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher_foreground)
+            scaleType = ImageView.ScaleType.FIT_XY
+        }
+        logoBox.addView(logoImg, FrameLayout.LayoutParams(dp(66), dp(66), Gravity.CENTER))
+        header.addView(logoBox, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, 0, 0)
         }
-        titleCol.addView(label("Gemini Chat", 19f, TEXT, Fonts.bold))
+        titleCol.addView(label("Mega", 21f, Color.WHITE, Fonts.bold))
         statusView = label("●", 11f, MUTED, Fonts.medium)
         titleCol.addView(statusView)
         header.addView(titleCol, LinearLayout.LayoutParams(0, WRAP, 1f))
 
         header.addView(
-            circleBtn("🗑", 42, false) { clearChat() },
+            iconBtn("trash", 42, 0) { clearChat() },
             LinearLayout.LayoutParams(dp(42), dp(42)).apply { leftMargin = dp(8) }
         )
         header.addView(
-            circleBtn("⚙", 42, false) { showSettings() },
+            iconBtn("settings", 42, 0) { showSettings() },
             LinearLayout.LayoutParams(dp(42), dp(42)).apply { leftMargin = dp(8) }
         )
-        root.addView(header)
+        root.addView(header, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            setMargins(dp(10), dp(8), dp(10), 0)
+        })
 
-        // --- карточка режима ---
+        // --- карточка режима (стекло) ---
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(10), dp(10), dp(10))
-            background = rounded(SURFACE, dp(16).toFloat(), STROKE)
+            background = rounded(GLASS, dp(20).toFloat(), GLASS_STROKE)
         }
         val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
         phoneMode = Switch(this).apply {
-            thumbTintList = ColorStateList(states, intArrayOf(ACCENT, MUTED))
+            thumbTintList = ColorStateList(states, intArrayOf(BLUE2, MUTED))
             trackTintList = ColorStateList(
                 states,
-                intArrayOf(Color.parseColor("#557C5CFF"), Color.parseColor("#33FFFFFF"))
+                intArrayOf(Color.parseColor("#662B7BFF"), Color.parseColor("#33FFFFFF"))
             )
             setOnCheckedChangeListener { _, _ -> refreshStatus() }
         }
@@ -197,13 +383,13 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, dp(8), 0)
         }
-        cardText.addView(label("Управление телефоном", 14f, TEXT, Fonts.semi))
+        cardText.addView(label("Управление телефоном", 14f, Color.WHITE, Fonts.semi))
         cardText.addView(label("ИИ сам нажимает и вводит текст", 11f, MUTED, Fonts.regular))
         card.addView(phoneMode)
         card.addView(cardText, LinearLayout.LayoutParams(0, WRAP, 1f))
         card.addView(pill("Доступы") { showPermissions() })
         root.addView(card, LinearLayout.LayoutParams(MATCH, WRAP).apply {
-            setMargins(dp(12), dp(12), dp(12), 0)
+            setMargins(dp(10), dp(10), dp(10), 0)
         })
 
         // --- чат ---
@@ -218,39 +404,42 @@ class MainActivity : Activity() {
         }
         root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
-        // --- ввод ---
+        // --- поле ввода (стекло) ---
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            setPadding(dp(10), dp(6), dp(10), dp(10))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = rounded(GLASS, dp(30).toFloat(), GLASS_STROKE)
         }
         input = EditText(this).apply {
             hint = "Сообщение или команда…"
             setHintTextColor(MUTED)
-            setTextColor(TEXT)
+            setTextColor(Color.WHITE)
             typeface = Fonts.regular
             textSize = 15f
             maxLines = 5
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                     InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = rounded(SURFACE, dp(24).toFloat(), STROKE)
+            background = null
+            setPadding(dp(14), dp(10), dp(8), dp(10))
         }
-        val mic = circleBtn("🎤", 46, false) { startVoice() }
-        sendBtn = circleBtn("➤", 46, true) { submit() }
+        val mic = iconBtn("mic", 42, 2) { startVoice() }
+        sendBtn = iconBtn("send", 44, 1) { submit() }
         bar.addView(input, LinearLayout.LayoutParams(0, WRAP, 1f))
-        bar.addView(mic, LinearLayout.LayoutParams(dp(46), dp(46)).apply { leftMargin = dp(8) })
-        bar.addView(sendBtn, LinearLayout.LayoutParams(dp(46), dp(46)).apply { leftMargin = dp(8) })
-        root.addView(bar)
+        bar.addView(mic, LinearLayout.LayoutParams(dp(42), dp(42)).apply { leftMargin = dp(2) })
+        bar.addView(sendBtn, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(4) })
+        root.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            setMargins(dp(10), dp(4), dp(10), dp(10))
+        })
 
-        setContentView(root)
+        setContentView(frame)
 
         AgentService.listener = {
             agentBubble?.text = AgentService.logs.joinToString("\n")
-            scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         }
 
-        addBubble("Привет! Я твоя нейросеть на базе Gemini. Включи «Управление телефоном» и продиктуй команду 🎤", false)
+        addBubble("Привет! Я Mega — твоя нейросеть на базе Gemini. Включи «Управление телефоном» и продиктуй команду.", false)
         if (AgentService.logs.isNotEmpty()) {
             agentBubble = addBubble(AgentService.logs.joinToString("\n"), false, true)
         }
@@ -283,7 +472,7 @@ class MainActivity : Activity() {
         val a11y = AgentService.instance != null
         val overlay = Settings.canDrawOverlays(this)
         val (txt, col) = when {
-            !phoneMode.isChecked -> Pair("● Режим чата", ACCENT2)
+            !phoneMode.isChecked -> Pair("● Режим чата", BLUE2)
             !a11y -> Pair("● Спец. возможности не подключены", WARN)
             !overlay -> Pair("● Нужно разрешение «Поверх окон»", WARN)
             else -> Pair("● Готов управлять телефоном", GOOD)
@@ -297,12 +486,15 @@ class MainActivity : Activity() {
     private fun addBubble(text: String, isUser: Boolean, agent: Boolean = false): TextView {
         val r = dp(20).toFloat()
         val s = dp(6).toFloat()
-        val bg: GradientDrawable = if (isUser) {
-            GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(ACCENT, ACCENT2))
-        } else {
-            GradientDrawable().apply {
-                setColor(if (agent) AGENT_BG else SURFACE2)
-                setStroke(dp(1), if (agent) ACCENT else STROKE)
+        val bg: GradientDrawable = when {
+            isUser -> GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(BLUE_DEEP, BLUE2))
+            agent -> GradientDrawable().apply {
+                setColor(BLUE_GLASS)
+                setStroke(dp(1), BLUE_STROKE)
+            }
+            else -> GradientDrawable().apply {
+                setColor(GLASS)
+                setStroke(dp(1), GLASS_STROKE)
             }
         }
         bg.cornerRadii = if (isUser) floatArrayOf(r, r, r, r, s, s, r, r)
@@ -310,11 +502,11 @@ class MainActivity : Activity() {
 
         val tv = TextView(this).apply {
             this.text = text
-            textSize = 15f
+            textSize = if (agent) 13f else 15f
             typeface = Fonts.regular
             setLineSpacing(0f, 1.15f)
             setTextIsSelectable(true)
-            setTextColor(TEXT)
+            setTextColor(if (isUser) Color.WHITE else TEXT)
             maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = bg
@@ -323,8 +515,11 @@ class MainActivity : Activity() {
             setMargins(dp(4), dp(5), dp(4), dp(5))
             gravity = if (isUser) Gravity.END else Gravity.START
         }
+        tv.alpha = 0f
+        tv.translationY = dp(12).toFloat()
         chat.addView(tv, lp)
-        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+        tv.animate().alpha(1f).translationY(0f).setDuration(240).start()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         return tv
     }
 
@@ -340,26 +535,32 @@ class MainActivity : Activity() {
         addBubble("Чат очищен. О чём поговорим?", false)
     }
 
-    // ---------- окна (настройки / доступы) ----------
+    // ---------- окна с размытием фона ----------
 
     private fun sheet(title: String, content: View, actions: List<Pair<String, () -> Unit>>) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(16))
-            background = rounded(SURFACE, dp(24).toFloat(), STROKE)
         }
-        box.addView(label(title, 18f, TEXT, Fonts.bold))
+        box.addView(label(title, 20f, Color.WHITE, Fonts.bold))
         box.addView(content, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
 
-        val holder = ScrollView(this).apply { addView(box) }
-        val dlg = AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK).setView(holder).create()
+        val holder = ScrollView(this).apply {
+            addView(box)
+            isVerticalScrollBarEnabled = false
+        }
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.setContentView(holder)
 
         actions.forEachIndexed { i, (name, action) ->
             val primary = i == 0
-            val b = label(name, 14f, if (primary) Color.WHITE else TEXT, Fonts.semi).apply {
+            val r = dp(16).toFloat()
+            val b = label(name, 14f, Color.WHITE, Fonts.semi).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(12), dp(12), dp(12), dp(12))
-                background = if (primary) gradRipple(dp(14).toFloat()) else ripple(SURFACE2, dp(14).toFloat())
+                setPadding(dp(12), dp(13), dp(12), dp(13))
+                background = if (primary) ripple(blueGrad(r), r)
+                else ripple(rounded(GLASS, r, GLASS_STROKE), r)
                 setOnClickListener {
                     dlg.dismiss()
                     action()
@@ -368,12 +569,20 @@ class MainActivity : Activity() {
             box.addView(b, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
         }
 
+        dlg.window?.let { w ->
+            w.setBackgroundDrawable(rounded(Color.parseColor("#C0040408"), dp(28).toFloat(), GLASS_STROKE))
+            w.setLayout((resources.displayMetrics.widthPixels * 0.93).toInt(), WindowManager.LayoutParams.WRAP_CONTENT)
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            if (Build.VERSION.SDK_INT >= 31) {
+                w.setBackgroundBlurRadius(90)
+                val a = w.attributes
+                a.flags = a.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+                a.blurBehindRadius = 40
+                a.dimAmount = 0.55f
+                w.attributes = a
+            }
+        }
         dlg.show()
-        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        dlg.window?.setLayout(
-            (resources.displayMetrics.widthPixels * 0.93).toInt(),
-            WindowManager.LayoutParams.WRAP_CONTENT
-        )
     }
 
     private fun field(value: String, hint: String, rows: Int = 1): EditText =
@@ -381,7 +590,7 @@ class MainActivity : Activity() {
             setText(value)
             this.hint = hint
             setHintTextColor(MUTED)
-            setTextColor(TEXT)
+            setTextColor(Color.WHITE)
             typeface = Fonts.regular
             textSize = 14f
             if (rows == 1) {
@@ -390,8 +599,8 @@ class MainActivity : Activity() {
                 minLines = rows
                 gravity = Gravity.TOP or Gravity.START
             }
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = rounded(SURFACE2, dp(12).toFloat(), STROKE)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = rounded(GLASS, dp(14).toFloat(), GLASS_STROKE)
         }
 
     private fun addLabeled(parent: LinearLayout, title: String, v: View) {
@@ -412,7 +621,7 @@ class MainActivity : Activity() {
         val sysEt = field(prefs.getString("sys", DEFAULT_SYS) ?: DEFAULT_SYS, "Характер нейросети", 3)
         addLabeled(form, "API-ключ Gemini", keyEt)
         addLabeled(form, "Модель для чата", modelEt)
-        addLabeled(form, "Модель для управления телефоном (flash-lite быстрее, flash умнее)", agentEt)
+        addLabeled(form, "Модель для управления телефоном (lite быстрее, flash умнее)", agentEt)
         addLabeled(form, "Системный промпт для чата", sysEt)
 
         sheet("Настройки", form, listOf(
@@ -429,7 +638,7 @@ class MainActivity : Activity() {
     }
 
     private fun statusRow(text: String, ok: Boolean): TextView =
-        label((if (ok) "✅  " else "❌  ") + text, 13f, if (ok) GOOD else BAD, Fonts.medium).apply {
+        label((if (ok) "●  " else "○  ") + text, 13f, if (ok) GOOD else BAD, Fonts.medium).apply {
             setPadding(0, dp(4), 0, dp(4))
         }
 
@@ -452,7 +661,7 @@ class MainActivity : Activity() {
         body.addView(statusRow("Специальные возможности подключены", a11y))
         body.addView(statusRow("Поверх других окон (кнопка СТОП)", overlay))
         body.addView(label(
-            "Если переключатель в настройках включён, а здесь ❌ — выключи и включи его заново. " +
+            "Если переключатель в настройках включён, а здесь не горит — выключи и включи его заново. " +
                     "На Xiaomi/Redmi/POCO ещё включи «Автозапуск» для приложения, поставь батарею " +
                     "«Без ограничений» и не смахивай приложение из недавних.",
             12f, MUTED, Fonts.regular
@@ -566,7 +775,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     busy = false
                     sendBtn.alpha = 1f
-                    scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                    scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
                 }
             }
         }.start()
