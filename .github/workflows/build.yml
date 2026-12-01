@@ -16,11 +16,20 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Cache debug keystore
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
           key: debug-keystore-v1
+
+      - name: Generate app icon
+        run: |
+          pip install pillow
+          python3 make_icon.py
 
       - name: Download Montserrat font
         run: |
