@@ -16,8 +16,10 @@
     </queries>
 
     <application
-        android:label="Gemini Chat"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:label="Mega"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:theme="@style/AppTheme">
 
         <activity
             android:name=".MainActivity"
@@ -32,7 +34,7 @@
         <service
             android:name=".AgentService"
             android:exported="true"
-            android:label="Gemini Chat"
+            android:label="Mega"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
