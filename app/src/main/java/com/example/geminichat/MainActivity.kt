@@ -209,6 +209,7 @@ class MainActivity : Activity() {
         const val DEFAULT_AGENT_MODEL = "gemini-3.5-flash-lite"
         const val DEFAULT_SYS = "Ты — Mega, полезный и дружелюбный ИИ-ассистент. Отвечай на языке пользователя."
         const val REQ_VOICE = 100
+        const val REQ_MIC = 2
     }
 
     // палитра: чёрный AMOLED, белый, синий
@@ -232,6 +233,7 @@ class MainActivity : Activity() {
     private lateinit var input: EditText
     private lateinit var sendBtn: ImageView
     private lateinit var phoneMode: Switch
+    private lateinit var wakeSwitch: Switch
     private lateinit var statusView: TextView
     private var agentBubble: TextView? = null
     private val history = JSONArray()
@@ -242,6 +244,7 @@ class MainActivity : Activity() {
     private val ticker = object : Runnable {
         override fun run() {
             refreshStatus()
+            if (wakeSwitch.isChecked != WakeService.running) wakeSwitch.isChecked = WakeService.running
             handler.postDelayed(this, 1500)
         }
     }
@@ -392,6 +395,39 @@ class MainActivity : Activity() {
             setMargins(dp(10), dp(10), dp(10), 0)
         })
 
+        // --- карточка игрового режима (стекло) ---
+        val gameCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+            background = rounded(GLASS, dp(20).toFloat(), GLASS_STROKE)
+        }
+        wakeSwitch = Switch(this).apply {
+            thumbTintList = ColorStateList(states, intArrayOf(BLUE2, MUTED))
+            trackTintList = ColorStateList(
+                states,
+                intArrayOf(Color.parseColor("#662B7BFF"), Color.parseColor("#33FFFFFF"))
+            )
+            isChecked = WakeService.running
+            setOnCheckedChangeListener { btn, on ->
+                if (btn.isPressed) {
+                    if (on) enableWake() else stopWake()
+                }
+            }
+        }
+        val gameText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(8), 0)
+        }
+        gameText.addView(label("Игровой режим", 14f, Color.WHITE, Fonts.semi))
+        gameText.addView(label("Скажи «Привет Мега» — ИИ играет за тебя", 11f, MUTED, Fonts.regular))
+        gameCard.addView(wakeSwitch)
+        gameCard.addView(gameText, LinearLayout.LayoutParams(0, WRAP, 1f))
+        gameCard.addView(pill("Играть") { startGameNow() })
+        root.addView(gameCard, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            setMargins(dp(10), dp(8), dp(10), 0)
+        })
+
         // --- чат ---
         chat = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -439,7 +475,7 @@ class MainActivity : Activity() {
             scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         }
 
-        addBubble("Привет! Я Mega — твоя нейросеть на базе Gemini. Включи «Управление телефоном» и продиктуй команду.", false)
+        addBubble("Привет! Я Mega — твоя нейросеть на базе Gemini. Включи «Управление телефоном» и продиктуй команду, либо включи игровой режим и скажи «Привет Мега» в игре.", false)
         if (AgentService.logs.isNotEmpty()) {
             agentBubble = addBubble(AgentService.logs.joinToString("\n"), false, true)
         }
@@ -472,6 +508,7 @@ class MainActivity : Activity() {
         val a11y = AgentService.instance != null
         val overlay = Settings.canDrawOverlays(this)
         val (txt, col) = when {
+            WakeService.running -> Pair("● Слушаю «Привет Мега»", GOOD)
             !phoneMode.isChecked -> Pair("● Режим чата", BLUE2)
             !a11y -> Pair("● Спец. возможности не подключены", WARN)
             !overlay -> Pair("● Нужно разрешение «Поверх окон»", WARN)
@@ -479,6 +516,70 @@ class MainActivity : Activity() {
         }
         statusView.text = txt
         statusView.setTextColor(col)
+    }
+
+    // ---------- игровой режим ----------
+
+    private fun enableWake() {
+        if (Build.VERSION.SDK_INT < 30) {
+            toast("Игровой режим работает на Android 11 и новее")
+            wakeSwitch.isChecked = false
+            return
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            return
+        }
+        startWake()
+    }
+
+    private fun startWake() {
+        try {
+            startForegroundService(Intent(this, WakeService::class.java))
+            toast("Слушаю «Привет Мега». Микрофон включён, это видно в уведомлении.")
+        } catch (e: Exception) {
+            toast("Не удалось включить прослушивание: ${e.message}")
+            wakeSwitch.isChecked = false
+        }
+    }
+
+    private fun stopWake() {
+        stopService(Intent(this, WakeService::class.java))
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startWake()
+            } else {
+                wakeSwitch.isChecked = false
+                toast("Без доступа к микрофону слушать «Привет Мега» нельзя")
+            }
+        }
+    }
+
+    private fun startGameNow() {
+        val svc = AgentService.instance
+        if (svc == null) {
+            toast("Спец. возможности не подключены. Открой «Доступы».")
+            showPermissions()
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            toast("Нужно разрешение «Поверх других окон»: без кнопки СТОП я не запущусь")
+            showPermissions()
+            return
+        }
+        AgentService.logs.clear()
+        val err = svc.beginGame("")
+        if (err != null) {
+            toast(err)
+            return
+        }
+        addBubble("Игровой режим", true)
+        agentBubble = addBubble("⏳ Открой игру — я начну сам", false, true)
+        handler.postDelayed({ moveTaskToBack(true) }, 300)
     }
 
     // ---------- пузыри ----------
@@ -618,10 +719,12 @@ class MainActivity : Activity() {
             prefs.getString("agent_model", DEFAULT_AGENT_MODEL) ?: DEFAULT_AGENT_MODEL,
             DEFAULT_AGENT_MODEL
         )
+        val gameEt = field(prefs.getString("game_model", "") ?: "", "по умолчанию как для управления")
         val sysEt = field(prefs.getString("sys", DEFAULT_SYS) ?: DEFAULT_SYS, "Характер нейросети", 3)
         addLabeled(form, "API-ключ Gemini", keyEt)
         addLabeled(form, "Модель для чата", modelEt)
         addLabeled(form, "Модель для управления телефоном (lite быстрее, flash умнее)", agentEt)
+        addLabeled(form, "Модель для игр (нужна поддержка картинок)", gameEt)
         addLabeled(form, "Системный промпт для чата", sysEt)
 
         sheet("Настройки", form, listOf(
@@ -630,6 +733,7 @@ class MainActivity : Activity() {
                     .putString("key", keyEt.text.toString().trim())
                     .putString("model", modelEt.text.toString().trim().ifEmpty { DEFAULT_MODEL })
                     .putString("agent_model", agentEt.text.toString().trim().ifEmpty { DEFAULT_AGENT_MODEL })
+                    .putString("game_model", gameEt.text.toString().trim())
                     .putString("sys", sysEt.text.toString().trim().ifEmpty { DEFAULT_SYS })
                     .apply()
             },
@@ -657,13 +761,16 @@ class MainActivity : Activity() {
     private fun showPermissions() {
         val a11y = AgentService.instance != null
         val overlay = Settings.canDrawOverlays(this)
+        val mic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(statusRow("Специальные возможности подключены", a11y))
         body.addView(statusRow("Поверх других окон (кнопка СТОП)", overlay))
+        body.addView(statusRow("Микрофон (для «Привет Мега»)", mic))
         body.addView(label(
             "Если переключатель в настройках включён, а здесь не горит — выключи и включи его заново. " +
                     "На Xiaomi/Redmi/POCO ещё включи «Автозапуск» для приложения, поставь батарею " +
-                    "«Без ограничений» и не смахивай приложение из недавних.",
+                    "«Без ограничений» и не смахивай приложение из недавних. " +
+                    "Пока ИИ работает, кнопка громкости вниз тоже останавливает его.",
             12f, MUTED, Fonts.regular
         ).apply { setPadding(0, dp(8), 0, 0) })
 
