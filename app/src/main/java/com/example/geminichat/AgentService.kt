@@ -12,6 +12,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
@@ -80,6 +82,7 @@ Rules:
     private val runId = AtomicInteger(0)
     @Volatile private var worker: Thread? = null
     @Volatile private var receiverRegistered = false
+    @Volatile private var lastEventPkg: String? = null
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -104,8 +107,23 @@ Rules:
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val p = event.packageName?.toString()
+            if (p != null && p != packageName && p != "com.android.systemui") lastEventPkg = p
+        }
+    }
+
     override fun onInterrupt() {}
+
+    // Кнопка громкости вниз — аппаратный стоп на время работы ИИ
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event != null && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && worker?.isAlive == true) {
+            if (event.action == KeyEvent.ACTION_DOWN) cancelTask("⏹ Остановлено кнопкой громкости")
+            return true
+        }
+        return false
+    }
 
     override fun onUnbind(intent: Intent?): Boolean {
         cleanup()
@@ -146,27 +164,49 @@ Rules:
     }
 
     private fun abortNet() {
-        Thread { Gemini.abort() }.start()
+        Thread {
+            Gemini.abort()
+            GameBot.abortActive()
+        }.start()
     }
 
     // ---------- управление задачей ----------
 
-    fun runTask(task: String) {
+    private fun startWorker(body: (Int) -> Unit) {
         val id = runId.incrementAndGet() // делает недействительной любую старую задачу
         abortNet()
         worker?.interrupt()
-        val t = Thread { agentLoop(task, id) }
+        val t = Thread { body(id) }
         t.isDaemon = true
         t.setUncaughtExceptionHandler { _, e -> log(id, "❌ Сбой: ${e.message}") }
         worker = t
         t.start()
     }
 
+    fun runTask(task: String) = startWorker { id -> agentLoop(task, id) }
+
+    // Запуск игрового режима. Возвращает текст ошибки или null.
+    fun beginGame(extra: String): String? {
+        if (Build.VERSION.SDK_INT < 30) return "Игровой режим работает на Android 11 и новее"
+        if (!Settings.canDrawOverlays(this)) return "Нужно разрешение «Поверх других окон» (кнопка СТОП)"
+        try {
+            File(filesDir, "stop.flag").delete()
+            File(filesDir, "stop.ready").delete()
+            startForegroundService(Intent(this, StopService::class.java))
+            startForegroundService(Intent(this, KeepAliveService::class.java))
+        } catch (e: Throwable) {
+            return "Не удалось запустить кнопку СТОП: ${e.message}"
+        }
+        logs.clear()
+        startWorker { id -> gameLoop(extra, id) }
+        return null
+    }
+
     fun cancelTask(msg: String) {
         runId.incrementAndGet()
         abortNet()
         worker?.interrupt()
-        stopHelpers(false)
+        stopHelpers(true)
         logRaw(msg)
     }
 
@@ -178,6 +218,7 @@ Rules:
 
     private fun logRaw(m: String) {
         logs.add(m)
+        while (logs.size > 40) logs.removeAt(0)
         ui.post { listener?.invoke() }
     }
 
@@ -191,7 +232,50 @@ Rules:
         }
     }
 
-    // ---------- главный цикл ----------
+    private fun foregroundPkg(): String? {
+        val p = try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (e: Throwable) {
+            null
+        }
+        return p ?: lastEventPkg
+    }
+
+    // ---------- игровой режим ----------
+
+    private fun gameLoop(extra: String, id: Int) {
+        try {
+            log(id, "🎮 Игровой режим")
+            var waited = 0
+            while (!File(filesDir, "stop.ready").exists()) {
+                if (isCancelled(id)) throw CancellationException()
+                if (waited >= 5000) {
+                    log(id, "⚠ Кнопка СТОП не появилась — для безопасности остановлено")
+                    return
+                }
+                Thread.sleep(100)
+                waited += 100
+            }
+            val bot = GameBot(
+                this,
+                { isCancelled(id) },
+                { m ->
+                    log(id, m)
+                    if (m.startsWith("⏹") || m.startsWith("⚠") || m.startsWith("⏱")) toast(id, m)
+                },
+                { foregroundPkg() }
+            )
+            bot.run(extra)
+        } catch (e: CancellationException) {
+        } catch (e: InterruptedException) {
+        } catch (e: Throwable) {
+            log(id, "❌ Ошибка: ${e.message}")
+        } finally {
+            if (id == runId.get()) stopHelpers(true)
+        }
+    }
+
+    // ---------- главный цикл обычного режима ----------
 
     private fun agentLoop(task: String, id: Int) {
         val done = ArrayList<String>()
