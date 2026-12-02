@@ -36,11 +36,30 @@ class GameBot(
         const val MAX_SESSION_MS = 15 * 60 * 1000L
         const val SLICE_MS = 220L
         const val MIN_CYCLE_MS = 900L
+        const val MIN_CYCLE_DRIVE_MS = 300L
         const val MAX_HOLD_MS = 6000L
         const val IMG_MAX_SIDE = 720
+        const val IMG_DRIVE_SIDE = 640
         const val FALLBACK_MODEL = "gemini-2.5-flash-lite"
 
+        // Навигаторы и карты: в них игровой режим и автопилот не работают
+        val NAV = setOf(
+            "com.google.android.apps.maps",
+            "com.google.android.apps.maps.go",
+            "com.waze",
+            "ru.yandex.yandexnavi",
+            "ru.yandex.yandexmaps",
+            "ru.dublgis.dgismobile",
+            "com.here.app.maps",
+            "net.osmand",
+            "net.osmand.plus",
+            "app.organicmaps",
+            "com.sygic.aura"
+        )
+
         @Volatile private var active: GameBot? = null
+
+        fun current(): GameBot? = active
 
         fun abortActive() {
             try {
@@ -74,6 +93,33 @@ Rules:
 - NEVER tap: buy, shop, store, offers, remove ads, subscribe, install, download, open store, update, rate, share, invite, login, anything with real money, permission or system dialogs, chats or messages. Do not watch rewarded ads. If such a screen blocks progress, or the game asks for a login or payment, answer with "stop":"<reason in Russian>".
 - Ignore the red STOP button overlay; never tap it.
 """.trimIndent()
+
+        val SYSTEM_DRIVE = """
+You are the AUTOPILOT of the player's car in a mobile driving GAME. You control the touchscreen. Each turn you get a screenshot and sometimes a second image: a zoomed crop of the minimap/GPS region you reported earlier.
+The screenshot has a faint grid; the yellow labels show normalized coordinates: x from 0 (left) to 1 (right), y from 0 (top) to 1 (bottom). All coordinates you output use this system.
+Reply with ONE compact JSON object and nothing else:
+{"thought":"<max 6 words, Russian>",
+ "layout":{"stick":{"x":0.2,"y":0.8,"r":0.1} or null,"buttons":{"gas":{"x":0.9,"y":0.8},"brake":{"x":0.8,"y":0.8},"left":{"x":0.1,"y":0.8},"right":{"x":0.25,"y":0.8}}},
+ "map":{"x":0.02,"y":0.6,"w":0.3,"h":0.35},
+ "move":{"dx":0.0,"dy":0.0} or null,
+ "hold":["gas"],
+ "tap_xy":[],
+ "ms":1500,
+ "stop":null}
+Rules:
+- layout: send it in your first reply and whenever the controls change; otherwise OMIT it (it is remembered). Steering control may be: a virtual joystick or steering-wheel area (put its center and radius in layout.stick, steer with move.dx from -1 left to +1 right, dy 0 unless the stick also controls speed); or left/right arrow buttons (name them left and right, steer with hold ["left"] or ["right"]). Gas and brake pedals are buttons named gas and brake. If the car accelerates by itself, do not hold gas.
+- map: if you see a minimap, GPS or route panel, report its bounding box (x,y = top-left, w,h = size, all normalized) once, and again only if it moves. Otherwise omit it.
+- Road: look at the road in the main view. Keep the car in its lane, near the center of the road, away from edges, walls, barriers, oncoming traffic and pedestrians. Straight road: dx 0 (no steering button). Gentle curve: |dx| 0.2-0.4. Sharp turn: |dx| 0.6-1.0 and release gas or brake first. Prefer a moderate, safe speed. Slow down near junctions and obstacles.
+- Navigator: follow the colored route line or arrow on the minimap/GPS (often yellow, purple, blue or green). In most games the minimap is rotated so the car points UP: if the route turns right ahead, turn right at the next possible junction or turn; if it goes straight, go straight. If the map has north up, compare the car icon heading with the route. If a text or arrow instruction appears (for example turn left in 100 m), follow it. At the destination marker slow down and stop: move null, hold []. If no route is visible, stay on the main road and go straight at junctions.
+- If a menu, dialog, pause screen or full-screen map is open, close it with its close or back button using tap_xy. Never open shops or offers.
+- If the car is stuck, upside down or against a wall: reverse (often hold ["brake"]) while steering the opposite way; if there is a reset or respawn car button, tap it with tap_xy.
+- Never press nitro, boost, handbrake or horn unless needed to avoid being stuck. Never hold gas and brake together.
+- Your command stays active until your next reply. ms = how long to keep it if the next reply is late; use 1000-2000.
+- NEVER tap: buy, shop, store, offers, remove ads, subscribe, install, download, update, rate, share, login, anything with real money, permission or system dialogs, chats or messages. If such a screen blocks progress, or the game wants a login or payment, answer "stop":"<reason in Russian>".
+- This is for games only. If the screenshot is not a video game (a real camera, real navigation, the phone's own interface), answer "stop":"Это не игра".
+- If steering is possible only by tilting the phone, answer "stop":"Руление только наклоном телефона — не поддерживается".
+- Ignore the red STOP button overlay; never tap it.
+""".trimIndent()
     }
 
     private class Cmd(
@@ -98,10 +144,12 @@ Rules:
 
     private class Held(var stroke: GestureDescription.StrokeDescription, var x: Float, var y: Float)
 
-    private class Shot(val b64: String)
+    private class Shot(val b64: String, val map: String?)
 
     @Volatile private var cmd: Cmd? = null
     @Volatile private var layout: Layout? = null
+    @Volatile private var mapBox: FloatArray? = null
+    @Volatile private var autopilot = false
     @Volatile private var screenW = 0
     @Volatile private var screenH = 0
     @Volatile private var running = true
@@ -109,9 +157,21 @@ Rules:
     private val exec = Executors.newSingleThreadExecutor()
     private var noThinkingCfg = false
 
+    fun setAutopilot(on: Boolean) {
+        if (autopilot == on) return
+        autopilot = on
+        log(if (on) "🚗 Автопилот включён" else "🎮 Обычный игровой режим")
+    }
+
     // ---------- главный цикл («мозг») ----------
 
-    fun run(extra: String) {
+    fun run(extra0: String) {
+        var extra = extra0
+        if (extra.startsWith("autopilot")) {
+            autopilot = true
+            extra = extra.removePrefix("autopilot").trim()
+        }
+
         val ctx = svc.applicationContext
         val prefs = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
         val key = prefs.getString("key", "") ?: ""
@@ -128,8 +188,15 @@ Rules:
         }
 
         val locked = waitForGame(ctx) ?: return
+        if (locked in NAV) {
+            log("⚠ В навигаторах и картах игровой режим и автопилот не работают")
+            return
+        }
         val info = appInfo(ctx, locked)
-        log("🎮 Играю в «${info.first}». Стоп: красная кнопка, «Мега, стоп» или громкость вниз")
+        log(
+            (if (autopilot) "🚗 Автопилот в «${info.first}»" else "🎮 Играю в «${info.first}»") +
+                    ". Стоп: красная кнопка, «Мега, стоп» или громкость вниз"
+        )
         if (!info.second) log("⚠ Система не считает это приложение игрой — будь внимателен")
 
         active = this
@@ -171,15 +238,26 @@ Rules:
                     continue
                 }
 
-                val goal = if (extra.isBlank()) "Play the game for the owner and make progress." else extra
-                val prompt = "GOAL: $goal\nGAME APP: ${info.first}\n" +
-                        "SESSION: ${(System.currentTimeMillis() - started) / 1000}s\n" +
-                        "PREVIOUS LAYOUT: $lastLayout\nLAST COMMAND: $lastCmd\n" +
-                        "Screenshot attached (grid labels = normalized coordinates)."
+                val drive = autopilot
+                val note = if (extra.isBlank()) "" else "OWNER NOTE: $extra\n"
+                val prompt = if (drive) {
+                    "MODE: AUTOPILOT (drive the player's car)\n$note" +
+                            "GAME APP: ${info.first}\n" +
+                            "PREVIOUS LAYOUT: $lastLayout\nLAST COMMAND: $lastCmd\n" +
+                            (if (shot.map != null) "Image 2 = zoomed crop of the minimap/GPS region you reported.\n"
+                            else "No minimap crop yet: if you see a minimap or GPS, report its box in \"map\".\n") +
+                            "Image 1 = full screenshot (grid labels = normalized coordinates)."
+                } else {
+                    val goal = if (extra.isBlank()) "Play the game for the owner and make progress." else extra
+                    "GOAL: $goal\nGAME APP: ${info.first}\n" +
+                            "SESSION: ${(System.currentTimeMillis() - started) / 1000}s\n" +
+                            "PREVIOUS LAYOUT: $lastLayout\nLAST COMMAND: $lastCmd\n" +
+                            "Screenshot attached (grid labels = normalized coordinates)."
+                }
 
                 val reply: String
                 try {
-                    reply = ask(key, model, shot.b64, prompt)
+                    reply = ask(key, model, shot.b64, shot.map, prompt)
                 } catch (e: Exception) {
                     if (cancelled()) break
                     val msg = e.message ?: ""
@@ -213,7 +291,7 @@ Rules:
 
                 val j = parse(reply)
                 if (j == null) {
-                    Thread.sleep(300)
+                    Thread.sleep(200)
                     continue
                 }
                 val st = j.optString("stop", "")
@@ -228,18 +306,28 @@ Rules:
                     layout = lay
                     lastLayout = j.optJSONObject("layout")?.toString() ?: lastLayout
                 }
+                val mo = j.optJSONObject("map")
+                if (drive && mo != null) {
+                    mapBox = floatArrayOf(
+                        mo.optDouble("x", 0.0).toFloat(),
+                        mo.optDouble("y", 0.0).toFloat(),
+                        mo.optDouble("w", 0.3).toFloat(),
+                        mo.optDouble("h", 0.3).toFloat()
+                    )
+                }
                 val c = readCmd(j)
                 cmd = c
                 lastCmd = cmdText(c)
                 log("• ${j.optString("thought")} → $lastCmd")
 
+                val minCycle = if (autopilot) MIN_CYCLE_DRIVE_MS else MIN_CYCLE_MS
                 val spent = System.currentTimeMillis() - now0
-                if (spent < MIN_CYCLE_MS) Thread.sleep(MIN_CYCLE_MS - spent)
+                if (spent < minCycle) Thread.sleep(minCycle - spent)
             }
         } finally {
             running = false
             cmd = null
-            active = null
+            if (active === this) active = null
             try {
                 conn?.disconnect()
             } catch (_: Exception) {
@@ -292,7 +380,7 @@ Rules:
         }
     }
 
-    // ---------- скриншот ----------
+    // ---------- скриншот (+ увеличенная миникарта в автопилоте) ----------
 
     private fun screenshot(): Shot? {
         if (Build.VERSION.SDK_INT < 30) return null
@@ -325,13 +413,41 @@ Rules:
 
             val w = soft.width
             val h = soft.height
-            val sc = IMG_MAX_SIDE.toFloat() / max(w, h)
+            val drive = autopilot
+            val maxSide = if (drive) IMG_DRIVE_SIDE else IMG_MAX_SIDE
+            val sc = maxSide.toFloat() / max(w, h)
             val nw = if (sc < 1f) max(64, (w * sc).toInt()) else w
             val nh = if (sc < 1f) max(64, (h * sc).toInt()) else h
 
             val out = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888)
             val cv = Canvas(out)
             cv.drawBitmap(soft, null, Rect(0, 0, nw, nh), Paint(Paint.FILTER_BITMAP_FLAG))
+
+            // увеличенная вырезка миникарты из исходного кадра (в хорошем разрешении)
+            var mapB64: String? = null
+            val mb = mapBox
+            if (drive && mb != null) {
+                try {
+                    val x0 = (mb[0].coerceIn(0f, 0.95f) * w).toInt()
+                    val y0 = (mb[1].coerceIn(0f, 0.95f) * h).toInt()
+                    val cw = (mb[2].coerceIn(0.05f, 1f) * w).toInt().coerceAtMost(w - x0)
+                    val ch = (mb[3].coerceIn(0.05f, 1f) * h).toInt().coerceAtMost(h - y0)
+                    if (cw >= 24 && ch >= 24) {
+                        val crop = Bitmap.createBitmap(soft, x0, y0, cw, ch)
+                        val k = 384f / max(cw, ch)
+                        val sized = if (k < 1f) {
+                            Bitmap.createScaledBitmap(crop, max(32, (cw * k).toInt()), max(32, (ch * k).toInt()), true)
+                        } else crop
+                        val bm = ByteArrayOutputStream()
+                        sized.compress(Bitmap.CompressFormat.JPEG, 72, bm)
+                        mapB64 = Base64.encodeToString(bm.toByteArray(), Base64.NO_WRAP)
+                        if (sized !== crop) sized.recycle()
+                        if (crop !== soft) crop.recycle()
+                    }
+                } catch (e: Throwable) {
+                    mapB64 = null
+                }
+            }
             soft.recycle()
 
             val gp = Paint()
@@ -350,11 +466,11 @@ Rules:
             }
 
             val bos = ByteArrayOutputStream()
-            out.compress(Bitmap.CompressFormat.JPEG, 65, bos)
+            out.compress(Bitmap.CompressFormat.JPEG, if (drive) 60 else 65, bos)
             out.recycle()
             screenW = w
             screenH = h
-            return Shot(Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP))
+            return Shot(Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP), mapB64)
         } finally {
             buf.close()
         }
@@ -362,10 +478,11 @@ Rules:
 
     // ---------- запрос к Gemini ----------
 
-    private fun ask(key: String, model: String, b64: String, prompt: String): String {
+    private fun ask(key: String, model: String, b64: String, map: String?, prompt: String): String {
+        val drive = autopilot
         val gc = JSONObject()
             .put("responseMimeType", "application/json")
-            .put("maxOutputTokens", 600)
+            .put("maxOutputTokens", if (drive) 320 else 600)
         if (!noThinkingCfg) {
             val tc = JSONObject()
             if (model.contains("gemini-3")) tc.put("thinkingLevel", "minimal")
@@ -376,9 +493,13 @@ Rules:
             .put(JSONObject().put("text", prompt))
             .put(JSONObject().put("inline_data",
                 JSONObject().put("mime_type", "image/jpeg").put("data", b64)))
+        if (map != null) {
+            parts.put(JSONObject().put("inline_data",
+                JSONObject().put("mime_type", "image/jpeg").put("data", map)))
+        }
         val body = JSONObject()
             .put("systemInstruction", JSONObject()
-                .put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
+                .put("parts", JSONArray().put(JSONObject().put("text", if (drive) SYSTEM_DRIVE else SYSTEM))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", gc)
 
@@ -389,8 +510,8 @@ Rules:
             c.requestMethod = "POST"
             c.setRequestProperty("Content-Type", "application/json")
             c.setRequestProperty("x-goog-api-key", key)
-            c.connectTimeout = 6000
-            c.readTimeout = 12000
+            c.connectTimeout = if (drive) 5000 else 6000
+            c.readTimeout = if (drive) 10000 else 12000
             c.doOutput = true
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
@@ -404,7 +525,7 @@ Rules:
                 }
                 if (code == 400 && !noThinkingCfg) {
                     noThinkingCfg = true
-                    return ask(key, model, b64, prompt)
+                    return ask(key, model, b64, map, prompt)
                 }
                 throw Exception("HTTP $code: $msg")
             }
@@ -490,7 +611,9 @@ Rules:
                 )
             }
         }
-        val ms = j.optLong("ms", 2500L).coerceIn(500L, MAX_HOLD_MS)
+        val drive = autopilot
+        val cap = if (drive) 3000L else MAX_HOLD_MS
+        val ms = j.optLong("ms", if (drive) 1500L else 2500L).coerceIn(500L, cap)
         return Cmd(
             dx, dy,
             strList(j.optJSONArray("hold")), strList(j.optJSONArray("tap")),
@@ -569,7 +692,7 @@ Rules:
 
                     val strokes = ArrayList<GestureDescription.StrokeDescription>()
 
-                    // --- джойстик ---
+                    // --- джойстик / руль ---
                     var wantStick = false
                     var cx = 0f
                     var cy = 0f
