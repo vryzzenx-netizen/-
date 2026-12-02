@@ -16,13 +16,15 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.widget.Toast
 
-// Слушает «Привет Мега» (запускает игровой режим) и «Мега, стоп» (останавливает).
+// Слушает: «Привет Мега» (игровой режим), «Включи автопилот» (автопилот),
+// «Мега, стоп» / «Выключи автопилот» (полная остановка).
 class WakeService : Service() {
 
     companion object {
         @Volatile var running = false
         private val WAKE = Regex("""привет\s*(?:м[еэ]г[аоуиы]|mega)""")
-        private val STOP = Regex("""(?:м[еэ]г[аоуиы]|mega)\s*(?:стоп|хватит|остановись)|(?:стоп|хватит)\s*(?:м[еэ]г[аоуиы]|mega)""")
+        private val AUTO = Regex("""(?:включ|запуст|активир|вруби|давай)[а-я]*\s*(?:м[еэ]г[аоуиы]\s*)?авто\s*пилот|(?:м[еэ]г[аоуиы]|mega)\s*авто\s*пилот""")
+        private val STOP = Regex("""(?:м[еэ]г[аоуиы]|mega)\s*(?:стоп|хватит|остановись)|(?:стоп|хватит)\s*(?:м[еэ]г[аоуиы]|mega)|(?:выключ|отключ|останов|прекрати)[а-я]*\s*авто\s*пилот|авто\s*пилот\s*(?:стоп|выкл[а-я]*|отмена)""")
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -44,7 +46,7 @@ class WakeService : Service() {
                 NotificationChannel("wake", "Голосовая активация", NotificationManager.IMPORTANCE_LOW)
             )
             val n = Notification.Builder(this, "wake")
-                .setContentTitle("Mega слушает «Привет Мега»")
+                .setContentTitle("Mega слушает «Привет Мега» и «Включи автопилот»")
                 .setContentText("Микрофон включён. Выключается переключателем в приложении")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
@@ -121,6 +123,9 @@ class WakeService : Service() {
                 onStopWord()
                 return true
             }
+            if (AUTO.containsMatchIn(t)) {
+                return onAutopilot()
+            }
             val m = WAKE.find(t)
             if (m != null) {
                 val rest = if (m.range.last + 1 <= t.length) t.substring(m.range.last + 1).trim() else ""
@@ -136,13 +141,37 @@ class WakeService : Service() {
         restartLater(1200)
     }
 
+    private fun onAutopilot(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - lastTrigger < 4000) return false
+        lastTrigger = now
+        rec?.cancel()
+        val bot = GameBot.current()
+        val err: String? = if (bot != null) {
+            bot.setAutopilot(true)
+            null
+        } else {
+            val svc = AgentService.instance
+            if (svc == null) "Включи «Специальные возможности» для Mega" else svc.beginGame("autopilot")
+        }
+        Toast.makeText(this, err ?: "🚗 Автопилот включён", Toast.LENGTH_SHORT).show()
+        restartLater(1500)
+        return true
+    }
+
     private fun onWake(extra: String): Boolean {
         val now = System.currentTimeMillis()
         if (now - lastTrigger < 6000) return false
         lastTrigger = now
         rec?.cancel()
-        val svc = AgentService.instance
-        val err = if (svc == null) "Включи «Специальные возможности» для Mega" else svc.beginGame(extra)
+        val bot = GameBot.current()
+        val err: String? = if (bot != null) {
+            bot.setAutopilot(false)
+            null
+        } else {
+            val svc = AgentService.instance
+            if (svc == null) "Включи «Специальные возможности» для Mega" else svc.beginGame(extra)
+        }
         Toast.makeText(this, err ?: "🎮 Игровой режим включён", Toast.LENGTH_SHORT).show()
         restartLater(1500)
         return true
